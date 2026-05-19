@@ -125,7 +125,7 @@ export default function App() {
               Анализ отзывов вашего приложения
             </h2>
             <p className="text-gray-500 max-w-xl mx-auto mb-2">
-              Вставьте ссылку на приложение из App Store — ИИ проанализирует отзывы,
+              Вставьте ссылку на приложение из App Store или Google Play — ИИ проанализирует отзывы,
               найдёт проблемы и сформирует канбан-доску.
             </p>
             {!isConfigured && (
