@@ -40,33 +40,152 @@ export function detectStoreType(url: string): StoreType {
   return 'unknown';
 }
 
+// ─── App Store reviews (client-side, iTunes RSS works via CORS) ───────
+
+async function fetchAppStoreReviews(url: string): Promise<{ reviews: Review[]; appName: string }> {
+  const idMatch = url.match(/\/id(\d+)/);
+  if (!idMatch) throw new Error('Не удалось извлечь ID из ссылки App Store');
+  const appId = idMatch[1];
+
+  // App name
+  let appName = 'Приложение';
+  try {
+    const r = await fetch(`https://itunes.apple.com/lookup?id=${appId}`);
+    if (r.ok) {
+      const d: any = await r.json();
+      if (d.results?.length) appName = d.results[0].trackName || appName;
+    }
+  } catch { /* ok */ }
+
+  // Reviews via RSS
+  const all: any[] = [];
+  for (let page = 1; page <= 4; page++) {
+    try {
+      const r = await fetch(
+        `https://itunes.apple.com/rss/customerreviews/page=${page}/id=${appId}/sortby=mostrecent/json`
+      );
+      if (!r.ok) break;
+      const d: any = await r.json();
+      const entries = d?.feed?.entry;
+      if (!Array.isArray(entries) || entries.length === 0) break;
+      const revs = entries.filter((e: any) => e['im:rating']?.label);
+      if (revs.length === 0) break;
+      all.push(...revs);
+      if (revs.length < 25) break;
+    } catch { break; }
+  }
+
+  const reviews: Review[] = all.map((e: any, i: number) => ({
+    id: e.id?.label || `as-${i}`,
+    author: e.author?.name?.label || 'Аноним',
+    rating: parseInt(e['im:rating']?.label || '0', 10),
+    text: e.content?.label || '',
+    date: e.updated?.label || new Date().toISOString(),
+    store: 'app_store' as const,
+    title: e.title?.label || '',
+    version: e['im:version']?.label || '',
+  }));
+
+  return { reviews, appName };
+}
+
+// ─── Google Play reviews (client-side via CORS proxy) ─────────────────
+
+async function fetchGooglePlayReviews(url: string): Promise<{ reviews: Review[]; appName: string }> {
+  const appId = new URL(url).searchParams.get('id');
+  if (!appId) throw new Error('Не удалось извлечь ID из ссылки Google Play (параметр ?id=)');
+
+  const pageUrl = `https://play.google.com/store/apps/details?id=${appId}&hl=ru`;
+
+  // Try direct, then CORS proxy
+  let resp: Response;
+  try {
+    resp = await fetch(pageUrl);
+  } catch {
+    try {
+      resp = await fetch('https://corsproxy.io/?' + encodeURIComponent(pageUrl));
+    } catch {
+      throw new Error(
+        'Не удалось загрузить страницу Google Play. ' +
+        'Установите расширение браузера "Allow CORS" или используйте ссылку на App Store.'
+      );
+    }
+  }
+
+  if (!resp.ok) throw new Error(`Не удалось загрузить страницу: ${resp.status}`);
+
+  const html = await resp.text();
+
+  // App name
+  let appName = 'Приложение';
+  const titleMatch = html.match(/<h1[^>]*class="[^"]*Fd93Bb[^"]*"[^>]*>([^<]+)/);
+  if (titleMatch) appName = titleMatch[1].trim();
+  else {
+    const m = html.match(/<title>([^<]+)\s*[-|]/);
+    if (m) appName = m[1].trim();
+  }
+
+  // Extract reviews from HTML
+  const reviews: Review[] = [];
+
+  // Method 1: AF_initDataCallback scripts
+  const scriptRegex = /AF_initDataCallback\(\s*\{[^}]*data:\s*(\[.*?\])\s*\}/gs;
+  for (const match of html.matchAll(scriptRegex)) {
+    try {
+      const dataStr = match[1];
+      if (dataStr.length > 500) {
+        const textMatches = dataStr.match(/"([^"]{20,300})"/g);
+        if (textMatches) {
+          for (const tm of textMatches.slice(0, 40)) {
+            const text = tm.slice(1, -1);
+            if (text.length >= 20 && /[а-яА-Яa-zA-Z]/.test(text) && !text.startsWith('http')) {
+              reviews.push({
+                id: `gp-${reviews.length}`,
+                author: 'Пользователь',
+                rating: 3,
+                text,
+                date: new Date().toISOString(),
+                store: 'google_play',
+              });
+            }
+          }
+        }
+      }
+    } catch { /* skip */ }
+    if (reviews.length >= 50) break;
+  }
+
+  // Method 2: review divs
+  if (reviews.length === 0) {
+    const reviewDivRegex = /<div[^>]*class="[^"]*h3YV2d[^"]*"[^>]*>([^<]+)</g;
+    for (const m of html.matchAll(reviewDivRegex)) {
+      const text = m[1].trim();
+      if (text.length >= 10) {
+        reviews.push({
+          id: `gp-${reviews.length}`,
+          author: 'Пользователь',
+          rating: 3,
+          text,
+          date: new Date().toISOString(),
+          store: 'google_play',
+        });
+      }
+      if (reviews.length >= 40) break;
+    }
+  }
+
+  return { reviews, appName };
+}
+
 // ─── Fetch reviews (main) ─────────────────────────────────────────────
 
 export async function fetchReviews(
   url: string,
   storeType: StoreType
 ): Promise<{ reviews: Review[]; appName: string }> {
-  if (storeType === 'unknown') throw new Error('Неизвестный тип магазина');
-
-  const response = await fetch('/api/reviews', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url, storeType }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Не удалось загрузить отзывы: ${response.status}`);
-  }
-
-  const data = await response.json();
-  if (!data.success) {
-    throw new Error(data.error || 'Не удалось загрузить отзывы.');
-  }
-
-  return {
-    reviews: Array.isArray(data.reviews) ? data.reviews : [],
-    appName: data.appName || 'Приложение',
-  };
+  if (storeType === 'app_store') return fetchAppStoreReviews(url);
+  if (storeType === 'google_play') return fetchGooglePlayReviews(url);
+  throw new Error('Неизвестный тип магазина');
 }
 
 // ─── GigaChat analysis (via serverless proxy) ─────────────────────────
